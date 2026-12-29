@@ -1,0 +1,425 @@
+diff --git a/block/file-posix.c b/block/file-posix.c
+index b862406..e04e6a8 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -43,6 +43,7 @@
+ #include "scsi/constants.h"
+ 
+ #if defined(__APPLE__) && (__MACH__)
++#include <sys/mount.h>
+ #include <sys/ioctl.h>
+ #if defined(HAVE_HOST_BLOCK_DEVICE)
+ #include <paths.h>
+diff --git a/configs/devices/arm-softmmu/ipodvideo.mak b/configs/devices/arm-softmmu/ipodvideo.mak
+new file mode 100644
+index 0000000..78ff254
+--- /dev/null
++++ b/configs/devices/arm-softmmu/ipodvideo.mak
+@@ -0,0 +1 @@
++CONFIG_IPOD_VIDEO_5G=y
+diff --git a/hw/arm/ipod_video/ipod_video.c b/hw/arm/ipod_video/ipod_video.c
+index dabdfd7..9a9aaa9 100644
+--- a/hw/arm/ipod_video/ipod_video.c
++++ b/hw/arm/ipod_video/ipod_video.c
+@@ -120,11 +120,70 @@ static const MemoryRegionOps pp502x_proc_id_ops = {
+  * of a machine with one core and was enough for Rockbox. It is not enough for
+  * Apple's firmware, which runs real initialisation on the COP.
+  */
++/*
++ * Apple's firmware leaves the COP polling a lock byte in internal RAM while it
++ * has nothing to do. That keeps a whole host core busy, which a phone cannot
++ * afford. When the COP has not left the same few instructions for several
++ * samples, it naps for COP_NAP_MS, runs for COP_RUN_MS and naps again until it
++ * gets out of the loop. A nap is not the guest's own sleep: PROC_CTL does not
++ * report it, and an interrupt ends it like any halt.
++ */
++#define COP_RUN_MS      1
++#define COP_NAP_MS      9
++#define COP_SPIN_COUNT  4
++#define COP_SPIN_BYTES  16
++
++static QEMUTimer *cop_nap_timer;
++static bool cop_napping;
++static uint32_t cop_last_pc;
++static int cop_spins;
++
++static void cop_nap_check(CPUState *cs, run_on_cpu_data data)
++{
++    uint32_t pc = ARM_CPU(cs)->env.regs[15];
++
++    if (cs->halted || cop_napping) {
++        return;
++    }
++    if (pc - cop_last_pc + COP_SPIN_BYTES <= 2 * COP_SPIN_BYTES) {
++        cop_spins++;
++    } else {
++        cop_spins = 0;
++        cop_last_pc = pc;
++    }
++    if (cop_spins >= COP_SPIN_COUNT) {
++        cop_napping = true;
++        cs->halted = 1;
++    }
++}
++
++static void cop_nap_tick(void *opaque)
++{
++    IPodVideoMachineState *nms = opaque;
++    CPUState *cs = CPU(nms->cpu[PP_CORE_COP]);
++    int64_t next = COP_NAP_MS;
++
++    if (cop_napping) {
++        cop_napping = false;
++        cs->halted = 0;
++        qemu_cpu_kick(cs);
++        next = COP_RUN_MS;
++    } else {
++        async_run_on_cpu(cs, cop_nap_check, RUN_ON_CPU_NULL);
++    }
++    timer_mod(cop_nap_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + next);
++}
++
+ static void pp502x_set_core_halted(IPodVideoMachineState *nms, int core,
+                                    bool halt)
+ {
+     CPUState *cs = CPU(nms->cpu[core]);
+ 
++    if (core == PP_CORE_COP) {
++        cop_napping = false;
++        cop_spins = 0;
++    }
++
+     if (halt) {
+         cs->halted = 1;
+         cpu_interrupt(cs, CPU_INTERRUPT_HALT);
+@@ -153,7 +212,8 @@ static uint64_t pp502x_proc_ctl_read(void *opaque, hwaddr offset, unsigned size)
+ 
+     core = pp502x_proc_ctl_core(offset);
+     return nms->proc_ctl[core]
+-         | (CPU(nms->cpu[core])->halted ? PP_PROC_SLEEPING : 0);
++         | (CPU(nms->cpu[core])->halted
++            && !(core == PP_CORE_COP && cop_napping) ? PP_PROC_SLEEPING : 0);
+ }
+ 
+ static void pp502x_proc_ctl_write(void *opaque, hwaddr offset, uint64_t value,
+@@ -634,6 +694,34 @@ static void ipod_video_key_event(void *opaque, int keycode)
+     qemu_set_irq(qdev_get_gpio_in(nms->intc, PP_I2C_IRQ), 1);
+ }
+ 
++/* The same input for a touch screen, called on the main loop (ui/ipodcore.c). */
++void ipod_video_set_button(uint32_t bit, bool down);
++void ipod_video_set_wheel(uint32_t position, bool touched);
++
++static void ipod_video_wheel_packet(IPodVideoMachineState *nms)
++{
++    nms->wheel_pending = true;
++    qemu_set_irq(qdev_get_gpio_in(nms->intc, PP_I2C_IRQ), 1);
++}
++
++void ipod_video_set_button(uint32_t bit, bool down)
++{
++    IPodVideoMachineState *nms = IPOD_VIDEO_MACHINE(qdev_get_machine());
++
++    nms->wheel_buttons = down ? nms->wheel_buttons | bit
++                              : nms->wheel_buttons & ~bit;
++    ipod_video_wheel_packet(nms);
++}
++
++void ipod_video_set_wheel(uint32_t position, bool touched)
++{
++    IPodVideoMachineState *nms = IPOD_VIDEO_MACHINE(qdev_get_machine());
++
++    nms->wheel_position = position % PP_WHEEL_CLICKS;
++    nms->wheel_touched = touched;
++    ipod_video_wheel_packet(nms);
++}
++
+ /*
+  * Clock and power control.
+  *
+@@ -1140,6 +1228,8 @@ static void ipod_video_machine_init(MachineState *machine)
+                           "pp502x.clickwheel", 0x1000);
+     memory_region_add_subregion_overlap(sysmem, CLICKWHEEL_MEM_BASE, wheel, 1);
+     qemu_add_kbd_event_handler(ipod_video_key_event, nms);
++    cop_nap_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, cop_nap_tick, nms);
++    timer_mod(cop_nap_timer, COP_NAP_MS);
+ 
+     MemoryRegion *clock = g_new(MemoryRegion, 1);
+     memory_region_init_io(clock, NULL, &pp502x_clock_ops, nms,
+diff --git a/include/ipodcore.h b/include/ipodcore.h
+new file mode 100644
+index 0000000..5fe31c9
+--- /dev/null
++++ b/include/ipodcore.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* What the iPhone app calls in the emulator. All functions are thread safe. */
++#ifndef IPODCORE_H
++#define IPODCORE_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#define IPODCORE_WIDTH  320
++#define IPODCORE_HEIGHT 240
++
++typedef enum {
++    IPODCORE_SELECT = 0x0100,
++    IPODCORE_NEXT   = 0x0200,
++    IPODCORE_PREV   = 0x0400,
++    IPODCORE_PLAY   = 0x0800,
++    IPODCORE_MENU   = 0x1000,
++} ipodcore_button_t;
++
++/* Start the emulator on its own thread. Once per process. */
++void ipodcore_start(const char *firmware, const char *disk);
++/* Copy the screen as BGRX if it changed since *serial. */
++bool ipodcore_copy_frame(uint32_t *pixels, uint32_t *serial);
++void ipodcore_button(uint32_t button, bool down);
++/* A finger on the wheel at position 0..95, clockwise. */
++void ipodcore_wheel(uint32_t position, bool touched);
++void ipodcore_pause(bool paused);
++#endif
+diff --git a/meson.build b/meson.build
+index 6c77d96..da9c6be 100644
+--- a/meson.build
++++ b/meson.build
+@@ -223,6 +223,12 @@ qemu_common_flags = [
+ qemu_cflags = []
+ qemu_ldflags = []
+ 
++host_ios = targetos == 'darwin' and cc.compiles('''
++  #include <TargetConditionals.h>
++  #if !TARGET_OS_IPHONE
++  #error not iOS
++  #endif''')
++
+ if targetos == 'darwin'
+   # Disable attempts to use ObjectiveC features in os/object.h since they
+   # won't work when we're compiling with gcc as a C compiler.
+@@ -3878,6 +3884,16 @@ foreach target : target_dirs
+       'dependencies': []
+     }]
+   endif
++  # iOS cannot start programs: the app loads the emulator as a library.
++  if host_ios
++    shared_library('ipodcore',
++                   dependencies: arch_deps + deps,
++                   objects: lib.extract_all_objects(recursive: true),
++                   link_depends: [block_syms, qemu_syms],
++                   link_args: ['-Wl,-install_name,@rpath/libipodcore.dylib',
++                               '-Wl,-exported_symbol,_ipodcore_*'])
++    execs = []
++  endif
+   foreach exe: execs
+     exe_name = exe['name']
+     if targetos == 'darwin'
+@@ -4012,7 +4028,9 @@ subdir('scripts')
+ subdir('tools')
+ subdir('pc-bios')
+ subdir('docs')
+-subdir('tests')
++if not host_ios
++  subdir('tests')
++endif
+ if gtk.found()
+   subdir('po')
+ endif
+diff --git a/tcg/region.c b/tcg/region.c
+index 8669245..1bab483 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -712,8 +712,11 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
+      */
+     prot = PROT_NONE;
+     flags = MAP_PRIVATE | MAP_ANONYMOUS;
+-#ifdef CONFIG_DARWIN
+-    /* Applicable to both iOS and macOS (Apple Silicon). */
++#if defined(CONFIG_DARWIN) && !defined(CONFIG_TCG_INTERPRETER)
++    /*
++     * Applicable to both iOS and macOS (Apple Silicon). The interpreter never
++     * executes the buffer, and iOS refuses MAP_JIT to normal apps.
++     */
+     if (!splitwx) {
+         flags |= MAP_JIT;
+     }
+diff --git a/ui/ipodcore.c b/ui/ipodcore.c
+new file mode 100644
+index 0000000..8189e06
+--- /dev/null
++++ b/ui/ipodcore.c
+@@ -0,0 +1,163 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Bridge between QEMU and the iPhone app: display out, wheel and buttons in. */
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "block/aio.h"
++#include "sysemu/sysemu.h"
++#include "sysemu/runstate.h"
++#include "ui/console.h"
++#include "ipodcore.h"
++
++void ipod_video_set_button(uint32_t bit, bool down);
++void ipod_video_set_wheel(uint32_t position, bool touched);
++
++static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t frame[IPODCORE_WIDTH * IPODCORE_HEIGHT];
++static uint32_t frame_serial;
++static DisplaySurface *surface;
++static bool running;          /* guarded by frame_lock */
++
++static void core_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
++{
++    pixman_image_t *dst;
++
++    if (!surface) {
++        return;
++    }
++    pthread_mutex_lock(&frame_lock);
++    dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, IPODCORE_WIDTH,
++                                   IPODCORE_HEIGHT, frame, IPODCORE_WIDTH * 4);
++    pixman_image_composite(PIXMAN_OP_SRC, surface->image, NULL, dst, 0, 0, 0, 0,
++                           0, 0, MIN(surface_width(surface), IPODCORE_WIDTH),
++                           MIN(surface_height(surface), IPODCORE_HEIGHT));
++    pixman_image_unref(dst);
++    frame_serial++;
++    pthread_mutex_unlock(&frame_lock);
++}
++
++static void core_switch(DisplayChangeListener *dcl, DisplaySurface *new_surface)
++{
++    surface = new_surface;
++    core_update(dcl, 0, 0, 0, 0);
++}
++
++static void core_refresh(DisplayChangeListener *dcl)
++{
++    graphic_hw_update(dcl->con);
++}
++
++static const DisplayChangeListenerOps core_ops = {
++    .dpy_name = "ipodcore",
++    .dpy_refresh = core_refresh,
++    .dpy_gfx_update = core_update,
++    .dpy_gfx_switch = core_switch,
++};
++static DisplayChangeListener core_dcl = { .ops = &core_ops };
++
++static void *core_thread(void *opaque)
++{
++    char **argv = opaque;
++
++    qemu_init(g_strv_length(argv), argv);
++    core_dcl.con = qemu_console_lookup_by_index(0);
++    register_displaychangelistener(&core_dcl);
++    pthread_mutex_lock(&frame_lock);
++    running = true;
++    pthread_mutex_unlock(&frame_lock);
++    qemu_main_loop();
++    return NULL;
++}
++
++void ipodcore_start(const char *firmware, const char *disk)
++{
++    GStrvBuilder *b = g_strv_builder_new();
++    g_autofree char *drive =
++        g_strdup_printf("if=ide,index=0,format=raw,file=%s", disk);
++    pthread_attr_t attr;
++    pthread_t thread;
++
++    g_strv_builder_add_many(b, "qemu", "-M", "iPod-Video,entry=0",
++                            "-accel", "tcg,tb-size=64",
++                            "-kernel", firmware, "-drive", drive, "-snapshot",
++                            "-display", "none", "-serial", "none",
++                            "-monitor", "none", NULL);
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
++    pthread_create(&thread, &attr, core_thread, g_strv_builder_end(b));
++    pthread_attr_destroy(&attr);
++}
++
++bool ipodcore_copy_frame(uint32_t *pixels, uint32_t *serial)
++{
++    bool changed;
++
++    pthread_mutex_lock(&frame_lock);
++    changed = *serial != frame_serial;
++    if (changed) {
++        memcpy(pixels, frame, sizeof(frame));
++        *serial = frame_serial;
++    }
++    pthread_mutex_unlock(&frame_lock);
++    return changed;
++}
++
++/* Input arrives on the app's threads; device code runs on the main loop. */
++typedef struct CoreEvent {
++    enum { EV_BUTTON, EV_WHEEL, EV_PAUSE } kind;
++    uint32_t value;
++    bool on;
++} CoreEvent;
++
++static void core_event(void *opaque)
++{
++    g_autofree CoreEvent *ev = opaque;
++
++    switch (ev->kind) {
++    case EV_BUTTON:
++        ipod_video_set_button(ev->value, ev->on);
++        break;
++    case EV_WHEEL:
++        ipod_video_set_wheel(ev->value, ev->on);
++        break;
++    case EV_PAUSE:
++        if (ev->on) {
++            vm_stop(RUN_STATE_PAUSED);
++        } else {
++            vm_start();
++        }
++        break;
++    }
++}
++
++static void core_post(int kind, uint32_t value, bool on)
++{
++    CoreEvent *ev;
++    bool ready;
++
++    pthread_mutex_lock(&frame_lock);
++    ready = running;
++    pthread_mutex_unlock(&frame_lock);
++    if (!ready) {
++        return;
++    }
++    ev = g_new(CoreEvent, 1);
++    *ev = (CoreEvent) { .kind = kind, .value = value, .on = on };
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), core_event, ev);
++}
++
++void ipodcore_button(uint32_t button, bool down)
++{
++    core_post(EV_BUTTON, button, down);
++}
++
++void ipodcore_wheel(uint32_t position, bool touched)
++{
++    core_post(EV_WHEEL, position, touched);
++}
++
++void ipodcore_pause(bool paused)
++{
++    core_post(EV_PAUSE, 0, paused);
++}
+diff --git a/ui/meson.build b/ui/meson.build
+index 0ccb338..f345584 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -6,6 +6,7 @@ system_ss.add(png)
+ system_ss.add(files(
+   'clipboard.c',
+   'console.c',
++  'ipodcore.c',
+   'cursor.c',
+   'input-keymap.c',
+   'input-legacy.c',

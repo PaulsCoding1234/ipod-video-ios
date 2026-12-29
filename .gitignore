@@ -1,0 +1,8 @@
+.DS_Store
+xcuserdata/
+project.xcworkspace/
+App/ipodcore.xcframework/
+# Never commit Apple software
+*.ipsw
+*.img
+*.ipa
